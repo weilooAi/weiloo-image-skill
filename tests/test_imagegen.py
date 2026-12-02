@@ -57,6 +57,16 @@ class FakeBinaryResponse:
         return False
 
 
+class RecordingBinaryResponse(FakeBinaryResponse):
+    def __init__(self, body: bytes) -> None:
+        super().__init__(body)
+        self.read_sizes: list[int | None] = []
+
+    def read(self, size: int | None = None) -> bytes:
+        self.read_sizes.append(size)
+        return self._body if size is None else self._body[:size]
+
+
 class TimeoutResponse:
     def read(self, _size: int | None = None) -> bytes:
         raise socket.timeout("timed out")
@@ -237,6 +247,135 @@ class ImagegenTests(unittest.TestCase):
                 "Codex-Weiloo-Image-Skill/1.0",
             )
             self.assertEqual(output_path.read_bytes(), image_bytes)
+
+    def test_response_limit_is_bounded_and_has_a_structured_error_code(self) -> None:
+        self.assertEqual(self.imagegen.MAX_JSON_RESPONSE_BYTES, 20 * 1024 * 1024)
+
+        with mock.patch.object(self.imagegen, "MAX_JSON_RESPONSE_BYTES", 8):
+            with self.assertRaises(self.imagegen.ImagegenError) as ctx:
+                self.imagegen._read_json_response(FakeBinaryResponse(b"012345678"))
+
+        self.assertEqual(ctx.exception.phase, "generation_response")
+        self.assertEqual(ctx.exception.code, "response_body_too_large")
+
+    def test_multi_candidate_response_uses_the_first_candidate_by_default(self) -> None:
+        first = b"\x89PNG\r\n\x1a\nfirst"
+        second = b"\x89PNG\r\n\x1a\nsecond"
+        payload = {
+            "data": [
+                {"b64_json": base64.b64encode(first).decode("ascii")},
+                {"b64_json": base64.b64encode(second).decode("ascii")},
+            ]
+        }
+
+        image = self.imagegen.image_bytes_from_response(payload)
+
+        self.assertEqual(image, first)
+
+    def test_all_delivery_writes_every_candidate_with_indexed_paths(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            output_path = Path(temp_dir) / "candidates.png"
+            first = b"\x89PNG\r\n\x1a\nfirst"
+            second = b"\x89PNG\r\n\x1a\nsecond"
+            response = FakeJsonResponse(
+                {
+                    "data": [
+                        {"b64_json": base64.b64encode(first).decode("ascii")},
+                        {"b64_json": base64.b64encode(second).decode("ascii")},
+                    ]
+                }
+            )
+
+            with mock.patch.object(self.imagegen.urllib.request, "urlopen", return_value=response):
+                output_paths = self.imagegen.generate_images(
+                    self._config(),
+                    prompt="两张候选图",
+                    size="1024x1024",
+                    output_path=output_path,
+                )
+
+            self.assertEqual(
+                output_paths,
+                [Path(temp_dir) / "candidates-1.png", Path(temp_dir) / "candidates-2.png"],
+            )
+            self.assertEqual(output_paths[0].read_bytes(), first)
+            self.assertEqual(output_paths[1].read_bytes(), second)
+
+    def test_all_delivery_enforces_candidate_and_total_size_limits(self) -> None:
+        image = b"\x89PNG\r\n\x1a\ncandidate"
+        payload = {
+            "data": [
+                {"b64_json": base64.b64encode(image).decode("ascii")},
+                {"b64_json": base64.b64encode(image).decode("ascii")},
+            ]
+        }
+
+        with mock.patch.object(self.imagegen, "MAX_DELIVERY_IMAGES", 1):
+            with self.assertRaises(self.imagegen.ImagegenError) as count_error:
+                self.imagegen.image_bytes_list_from_response(payload)
+
+        with mock.patch.object(self.imagegen, "MAX_DELIVERY_TOTAL_BYTES", len(image)):
+            with self.assertRaises(self.imagegen.ImagegenError) as size_error:
+                self.imagegen.image_bytes_list_from_response(payload)
+
+        self.assertEqual(count_error.exception.code, "delivery_candidate_limit_exceeded")
+        self.assertEqual(size_error.exception.code, "delivery_total_size_exceeded")
+
+    def test_all_delivery_checks_base64_size_before_decoding_the_next_candidate(self) -> None:
+        first = b"a" * 8
+        second = b"b" * 3
+        payload = {
+            "data": [
+                {"b64_json": base64.b64encode(first).decode("ascii")},
+                {"b64_json": base64.b64encode(second).decode("ascii")},
+            ]
+        }
+
+        with (
+            mock.patch.object(self.imagegen, "MAX_DELIVERY_TOTAL_BYTES", 10),
+            mock.patch.object(self.imagegen.base64, "b64decode", wraps=base64.b64decode) as decode,
+        ):
+            with self.assertRaises(self.imagegen.ImagegenError) as ctx:
+                self.imagegen.image_bytes_list_from_response(payload)
+
+        self.assertEqual(ctx.exception.code, "delivery_total_size_exceeded")
+        self.assertEqual(decode.call_count, 1)
+
+    def test_all_delivery_uses_remaining_total_size_as_the_url_read_limit(self) -> None:
+        first_response = RecordingBinaryResponse(b"a" * 8)
+        second_response = RecordingBinaryResponse(b"b" * 3)
+        payload = {
+            "data": [
+                {"url": "https://images.example.test/first.png"},
+                {"url": "https://images.example.test/second.png"},
+            ]
+        }
+
+        with (
+            mock.patch.object(self.imagegen, "MAX_DELIVERY_TOTAL_BYTES", 10),
+            mock.patch.object(
+                self.imagegen.urllib.request,
+                "urlopen",
+                side_effect=[first_response, second_response],
+            ),
+        ):
+            with self.assertRaises(self.imagegen.ImagegenError) as ctx:
+                self.imagegen.image_bytes_list_from_response(payload)
+
+        self.assertEqual(ctx.exception.code, "delivery_total_size_exceeded")
+        self.assertEqual(first_response.read_sizes, [11])
+        self.assertEqual(second_response.read_sizes, [3])
+
+    def test_first_delivery_ignores_an_invalid_trailing_candidate(self) -> None:
+        first = b"\x89PNG\r\n\x1a\nfirst"
+        payload = {
+            "data": [
+                {"b64_json": base64.b64encode(first).decode("ascii")},
+                None,
+            ]
+        }
+
+        self.assertEqual(self.imagegen.image_bytes_from_response(payload), first)
 
     def test_edit_posts_ordered_multipart_images_without_local_paths(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -647,6 +786,38 @@ class ImagegenTests(unittest.TestCase):
         )
         self.assertTrue(stdout.getvalue().isascii())
 
+    def test_main_emits_ordered_paths_for_all_delivery(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            output_path = Path(temp_dir) / "outputs" / "future-city.png"
+            generated_paths = [
+                (Path(temp_dir) / "outputs" / "future-city-1.png").resolve(),
+                (Path(temp_dir) / "outputs" / "future-city-2.png").resolve(),
+            ]
+            stdout = io.StringIO()
+
+            with (
+                mock.patch.object(self.imagegen, "ensure_config"),
+                mock.patch.object(self.imagegen, "generate_images", return_value=generated_paths),
+                contextlib.redirect_stdout(stdout),
+            ):
+                exit_code = self.imagegen.main(
+                    [
+                        "--prompt",
+                        "两张候选图",
+                        "--delivery",
+                        "all",
+                        "--output",
+                        str(output_path),
+                    ]
+                )
+
+        self.assertEqual(exit_code, 0)
+        self.assertEqual(
+            stdout.getvalue(),
+            f"IMAGE_PATHS={json.dumps([str(path) for path in generated_paths], ensure_ascii=True)}\n",
+        )
+        self.assertTrue(stdout.getvalue().isascii())
+
     def test_failed_generation_writes_a_redacted_diagnostic_report(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             workspace = Path(temp_dir)
@@ -676,6 +847,8 @@ class ImagegenTests(unittest.TestCase):
 
         self.assertEqual(exit_code, 1)
         self.assertIn("图片下载", report)
+        self.assertIn("错误代码：unclassified", report)
+        self.assertIn("本地交付状态：图片接口已返回图片引用；本地图片下载未完成。", report)
         self.assertIn("HTTP 状态：503", report)
         self.assertIn("响应方式：url", report)
         self.assertIn("下载主机：cdn.example.test", report)
