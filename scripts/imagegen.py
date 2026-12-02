@@ -34,8 +34,13 @@ USER_AGENT: Final = "Codex-Weiloo-Image-Skill/1.0"
 IMAGE_REQUEST_TIMEOUT_SECONDS: Final = 5 * 60
 IMAGE_DOWNLOAD_TIMEOUT_SECONDS: Final = 120
 DIAGNOSTIC_TIMEOUT_SECONDS: Final = 30
-MAX_JSON_RESPONSE_BYTES: Final = 5 * 1024 * 1024
+# An OpenAI-compatible image service may return multiple inline candidates in
+# one JSON document. Keep the aggregate response bounded while accommodating
+# normal multi-candidate responses.
+MAX_JSON_RESPONSE_BYTES: Final = 20 * 1024 * 1024
 MAX_IMAGE_BYTES: Final = 50 * 1024 * 1024
+MAX_DELIVERY_IMAGES: Final = 4
+MAX_DELIVERY_TOTAL_BYTES: Final = 80 * 1024 * 1024
 MAX_EDIT_IMAGES: Final = 4
 MAX_EDIT_IMAGE_BYTES: Final = 20 * 1024 * 1024
 MAX_EDIT_TOTAL_BYTES: Final = 40 * 1024 * 1024
@@ -62,6 +67,7 @@ class ImagegenError(Exception):
         message: str,
         *,
         phase: str = "unknown",
+        code: str = "unclassified",
         status_code: int | None = None,
         response_mode: str | None = None,
         remote_host: str | None = None,
@@ -69,6 +75,7 @@ class ImagegenError(Exception):
     ) -> None:
         super().__init__(message)
         self.phase = phase
+        self.code = code
         self.status_code = status_code
         self.response_mode = response_mode
         self.remote_host = remote_host
@@ -420,6 +427,7 @@ def _read_limited(
     error_message: str,
     *,
     phase: str,
+    error_code: str,
     response_mode: str | None = None,
     remote_host: str | None = None,
 ) -> bytes:
@@ -428,6 +436,7 @@ def _read_limited(
         raise ImagegenError(
             error_message,
             phase=phase,
+            code=error_code,
             response_mode=response_mode,
             remote_host=remote_host,
         )
@@ -440,6 +449,7 @@ def _read_json_response(response: Any, *, phase: str = "generation_response") ->
         MAX_JSON_RESPONSE_BYTES,
         "服务返回内容过大，请稍后重试。",
         phase=phase,
+        error_code="response_body_too_large",
     )
     try:
         payload = json.loads(body.decode("utf-8"))
@@ -450,7 +460,14 @@ def _read_json_response(response: Any, *, phase: str = "generation_response") ->
     return payload
 
 
-def _decode_base64_image(value: str, *, phase: str = "generation_response") -> bytes:
+def _decode_base64_image(
+    value: str,
+    *,
+    phase: str = "generation_response",
+    max_bytes: int = MAX_IMAGE_BYTES,
+    size_error_message: str = "服务返回的图片数据无效，请稍后重试。",
+    size_error_code: str = "image_file_too_large",
+) -> bytes:
     encoded = value.strip()
     if encoded.startswith("data:"):
         metadata, separator, encoded = encoded.partition(",")
@@ -460,24 +477,42 @@ def _decode_base64_image(value: str, *, phase: str = "generation_response") -> b
                 phase=phase,
                 response_mode="b64_json",
             )
+    compact = "".join(encoded.split())
+    padding = len(compact) - len(compact.rstrip("="))
+    maximum_decoded_size = ((len(compact) + 3) // 4) * 3 - padding
+    if maximum_decoded_size > max_bytes:
+        raise ImagegenError(
+            size_error_message,
+            phase=phase,
+            code=size_error_code,
+            response_mode="b64_json",
+        )
     try:
-        image = base64.b64decode("".join(encoded.split()), validate=True)
+        image = base64.b64decode(compact, validate=True)
     except (binascii.Error, ValueError) as exc:
         raise ImagegenError(
             "服务返回的图片数据无效，请稍后重试。",
             phase=phase,
             response_mode="b64_json",
         ) from exc
-    if not image or len(image) > MAX_IMAGE_BYTES:
+    if not image or len(image) > max_bytes:
         raise ImagegenError(
-            "服务返回的图片数据无效，请稍后重试。",
+            size_error_message if image else "服务返回的图片数据无效，请稍后重试。",
             phase=phase,
+            code=size_error_code if image else "unclassified",
             response_mode="b64_json",
         )
     return image
 
 
-def _download_image(url: str, *, response_phase: str = "generation_response") -> bytes:
+def _download_image(
+    url: str,
+    *,
+    response_phase: str = "generation_response",
+    max_bytes: int = MAX_IMAGE_BYTES,
+    size_error_message: str = "图片文件过大，请稍后重试。",
+    size_error_code: str = "image_file_too_large",
+) -> bytes:
     parsed = urllib.parse.urlparse(url)
     if parsed.scheme not in {"http", "https"} or not parsed.netloc:
         raise ImagegenError(
@@ -497,9 +532,10 @@ def _download_image(url: str, *, response_phase: str = "generation_response") ->
         with urllib.request.urlopen(request, timeout=IMAGE_DOWNLOAD_TIMEOUT_SECONDS) as response:
             image = _read_limited(
                 response,
-                MAX_IMAGE_BYTES,
-                "图片文件过大，请稍后重试。",
+                max_bytes,
+                size_error_message,
                 phase="image_download",
+                error_code=size_error_code,
                 response_mode="url",
                 remote_host=remote_host,
             )
@@ -528,25 +564,92 @@ def _download_image(url: str, *, response_phase: str = "generation_response") ->
     return image
 
 
+def _response_items(payload: dict[str, Any], *, response_phase: str) -> list[Any]:
+    data = payload.get("data")
+    if not isinstance(data, list) or not data:
+        raise ImagegenError("服务没有返回图片，请稍后重试。", phase=response_phase)
+    return data
+
+
+def _image_bytes_from_item(
+    item: Any,
+    *,
+    response_phase: str,
+    max_bytes: int = MAX_IMAGE_BYTES,
+    size_error_message: str = "图片文件过大，请稍后重试。",
+    size_error_code: str = "image_file_too_large",
+) -> bytes:
+    if not isinstance(item, dict):
+        raise ImagegenError("服务返回的图片数据无效，请稍后重试。", phase=response_phase)
+    base64_image = item.get("b64_json")
+    if isinstance(base64_image, str) and base64_image.strip():
+        return _decode_base64_image(
+            base64_image,
+            phase=response_phase,
+            max_bytes=max_bytes,
+            size_error_message=size_error_message,
+            size_error_code=size_error_code,
+        )
+
+    image_url = item.get("url")
+    if isinstance(image_url, str) and image_url.strip():
+        return _download_image(
+            image_url.strip(),
+            response_phase=response_phase,
+            max_bytes=max_bytes,
+            size_error_message=size_error_message,
+            size_error_code=size_error_code,
+        )
+
+    raise ImagegenError("服务没有返回图片，请稍后重试。", phase=response_phase)
+
+
 def image_bytes_from_response(
     payload: dict[str, Any],
     *,
     response_phase: str = "generation_response",
 ) -> bytes:
-    data = payload.get("data")
-    if not isinstance(data, list) or not data or not isinstance(data[0], dict):
-        raise ImagegenError("服务没有返回图片，请稍后重试。", phase=response_phase)
+    """Return the default, first candidate for the stable single-image contract."""
+    return _image_bytes_from_item(_response_items(payload, response_phase=response_phase)[0], response_phase=response_phase)
 
-    item = data[0]
-    base64_image = item.get("b64_json")
-    if isinstance(base64_image, str) and base64_image.strip():
-        return _decode_base64_image(base64_image, phase=response_phase)
 
-    image_url = item.get("url")
-    if isinstance(image_url, str) and image_url.strip():
-        return _download_image(image_url.strip(), response_phase=response_phase)
+def image_bytes_list_from_response(
+    payload: dict[str, Any],
+    *,
+    response_phase: str = "generation_response",
+) -> list[bytes]:
+    """Return every candidate after applying count and aggregate-size limits."""
+    items = _response_items(payload, response_phase=response_phase)
+    if len(items) > MAX_DELIVERY_IMAGES:
+        raise ImagegenError(
+            f"服务返回的候选图超过一次最多 {MAX_DELIVERY_IMAGES} 张的交付上限。",
+            phase=response_phase,
+            code="delivery_candidate_limit_exceeded",
+        )
 
-    raise ImagegenError("服务没有返回图片，请稍后重试。", phase=response_phase)
+    images: list[bytes] = []
+    total_size = 0
+    for item in items:
+        remaining_bytes = MAX_DELIVERY_TOTAL_BYTES - total_size
+        image_limit = min(MAX_IMAGE_BYTES, remaining_bytes)
+        image = _image_bytes_from_item(
+            item,
+            response_phase=response_phase,
+            max_bytes=image_limit,
+            size_error_message=(
+                "图片结果总大小超过一次交付上限。"
+                if image_limit < MAX_IMAGE_BYTES
+                else "图片文件过大，请稍后重试。"
+            ),
+            size_error_code=(
+                "delivery_total_size_exceeded"
+                if image_limit < MAX_IMAGE_BYTES
+                else "image_file_too_large"
+            ),
+        )
+        total_size += len(image)
+        images.append(image)
+    return images
 
 
 def _write_new_file_atomically(output_path: Path, image: bytes) -> None:
@@ -615,6 +718,40 @@ def _write_new_file_atomically(output_path: Path, image: bytes) -> None:
             pass
 
 
+def delivery_output_paths(output_path: Path, count: int) -> list[Path]:
+    """Produce deterministic, non-overlapping paths for one or more images."""
+    if count < 1:
+        raise ImagegenError("服务没有返回图片，请稍后重试。", phase="local_write")
+    if count == 1:
+        return [output_path]
+    return [
+        output_path.with_name(f"{output_path.stem}-{index}{output_path.suffix}")
+        for index in range(1, count + 1)
+    ]
+
+
+def _write_images(output_paths: list[Path], images: list[bytes]) -> list[Path]:
+    """Write a complete delivery set, removing only files created by this call on failure."""
+    if len(output_paths) != len(images) or not output_paths:
+        raise ImagegenError("图片交付结果无效，请稍后重试。", phase="local_write")
+    if any(path.exists() for path in output_paths):
+        raise ImagegenError("目标文件已存在，请指定新的 --output 路径。", phase="local_write")
+
+    written: list[Path] = []
+    try:
+        for output_path, image in zip(output_paths, images, strict=True):
+            _write_new_file_atomically(output_path, image)
+            written.append(output_path)
+    except ImagegenError:
+        for path in written:
+            try:
+                path.unlink()
+            except OSError:
+                pass
+        raise
+    return output_paths
+
+
 def _submit_image_request(
     request: urllib.request.Request,
     *,
@@ -664,6 +801,17 @@ def generate_image(config: Config, prompt: str, size: str, output_path: Path) ->
     return output_path
 
 
+def generate_images(config: Config, prompt: str, size: str, output_path: Path) -> list[Path]:
+    """Request an image set and publish every returned candidate within local limits."""
+    response_payload = _submit_image_request(
+        build_generation_request(config, prompt, size),
+        request_phase="generation_request",
+        response_phase="generation_response",
+    )
+    images = image_bytes_list_from_response(response_payload)
+    return _write_images(delivery_output_paths(output_path, len(images)), images)
+
+
 def edit_image(
     config: Config,
     prompt: str,
@@ -680,6 +828,23 @@ def edit_image(
     image = image_bytes_from_response(response_payload, response_phase="edit_response")
     _write_new_file_atomically(output_path, image)
     return output_path
+
+
+def edit_images(
+    config: Config,
+    prompt: str,
+    size: str,
+    images: list[EditImage],
+    output_path: Path,
+) -> list[Path]:
+    """Edit with validated local images and publish every returned candidate."""
+    response_payload = _submit_image_request(
+        build_edit_request(config, prompt, size, images),
+        request_phase="edit_request",
+        response_phase="edit_response",
+    )
+    results = image_bytes_list_from_response(response_payload, response_phase="edit_response")
+    return _write_images(delivery_output_paths(output_path, len(results)), results)
 
 
 def _slugify(value: str) -> str:
@@ -701,6 +866,12 @@ def default_output_path(prompt: str) -> Path:
 def _artifact_path_line(label: str, path: Path) -> str:
     """Emit an ASCII-only path record that survives terminal encoding changes."""
     return f"{label}={json.dumps(str(path.resolve()), ensure_ascii=True)}"
+
+
+def _artifact_paths_line(label: str, paths: list[Path]) -> str:
+    """Emit an ASCII-only JSON array of absolute paths for a multi-image result."""
+    values = [str(path.resolve()) for path in paths]
+    return f"{label}={json.dumps(values, ensure_ascii=True)}"
 
 
 def _diagnostic_report_path(kind: str) -> Path:
@@ -756,6 +927,19 @@ def _failure_next_step_lines(error: ImagegenError) -> list[str]:
     ]
 
 
+def _delivery_state(error: ImagegenError) -> str:
+    """Describe the furthest confirmed local handoff without assuming a host platform."""
+    if error.phase in {"generation_response", "edit_response"}:
+        return "图片接口已建立响应；尚未完成本地图片解析或保存。"
+    if error.phase == "image_download":
+        return "图片接口已返回图片引用；本地图片下载未完成。"
+    if error.phase == "local_write":
+        return "图片数据已取得；本地文件写入未完成。"
+    if error.outcome_uncertain:
+        return "本地等待结束前未取得完整结果；服务端状态待确认。"
+    return "未完成本地图片交付。"
+
+
 def _failure_report_markdown(error: ImagegenError, elapsed_ms: int) -> str:
     phase = PHASE_LABELS.get(error.phase, PHASE_LABELS["unknown"])
     status_code = str(error.status_code) if error.status_code is not None else "未获取"
@@ -764,10 +948,12 @@ def _failure_report_markdown(error: ImagegenError, elapsed_ms: int) -> str:
         [
             "# Weiloo 图片生成诊断报告",
             "",
-            "本次图片没有写入当前任务。以下内容来自本地脚本当次执行，不能证明服务端是否生成了图片。",
+            "本报告记录本地适配与交付阶段；服务端任务结果请结合失败阶段和服务后台确认。",
             "",
             "## 当次证据",
             f"- 失败阶段：{phase}",
+            f"- 错误代码：{error.code}",
+            f"- 本地交付状态：{_delivery_state(error)}",
             "- 用户提示：请查看当前 Codex 对话中的失败消息",
             f"- 总耗时：{elapsed_ms} ms",
             f"- HTTP 状态：{status_code}",
@@ -869,6 +1055,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("prompt", nargs="?", help="图片描述")
     parser.add_argument("-p", "--prompt", dest="prompt_option", help="图片描述")
     parser.add_argument("--size", default=DEFAULT_SIZE, help="图片尺寸，默认 1024x1024")
+    parser.add_argument(
+        "--delivery",
+        choices=("first", "all"),
+        default="first",
+        help="交付第一张候选图或服务返回的全部候选图，默认 first",
+    )
     parser.add_argument("-o", "--output", help="图片保存路径")
     parser.add_argument(
         "--image",
@@ -906,12 +1098,12 @@ def main(argv: list[str] | None = None) -> int:
         if args.configure and args.diagnose:
             raise ImagegenError("配置与诊断不能同时运行。", phase="input")
         if args.configure:
-            if args.prompt or args.prompt_option or args.output or args.image:
+            if args.prompt or args.prompt_option or args.output or args.image or args.delivery != "first":
                 raise ImagegenError("配置模式不接受图片描述、图片或输出路径。", phase="input")
             _run_setup()
             return 0
         if args.diagnose:
-            if args.prompt or args.prompt_option or args.output or args.image:
+            if args.prompt or args.prompt_option or args.output or args.image or args.delivery != "first":
                 raise ImagegenError("诊断模式不接受图片描述、图片或输出路径。", phase="input")
             report_path = run_environment_diagnostic()
             print(_artifact_path_line("DIAGNOSTIC_REPORT", report_path))
@@ -922,11 +1114,18 @@ def main(argv: list[str] | None = None) -> int:
         output_path = Path(args.output).expanduser() if args.output else default_output_path(prompt)
         images = load_edit_images(args.image) if args.image else []
         config = ensure_config()
-        generated = (
-            edit_image(config, prompt, size, images, output_path)
-            if images
-            else generate_image(config, prompt, size, output_path)
-        )
+        if args.delivery == "all":
+            generated = (
+                edit_images(config, prompt, size, images, output_path)
+                if images
+                else generate_images(config, prompt, size, output_path)
+            )
+        else:
+            generated = [
+                edit_image(config, prompt, size, images, output_path)
+                if images
+                else generate_image(config, prompt, size, output_path)
+            ]
     except ImagegenError as exc:
         print(f"错误：{exc}", file=sys.stderr)
         report_path = write_failure_report(exc, int((time.monotonic() - started_at) * 1000))
@@ -946,7 +1145,10 @@ def main(argv: list[str] | None = None) -> int:
 
     # Keep the success record ASCII-only so Codex can recover it through
     # terminals whose display encoding does not support Chinese text.
-    print(_artifact_path_line("IMAGE_PATH", generated))
+    if args.delivery == "first":
+        print(_artifact_path_line("IMAGE_PATH", generated[0]))
+    else:
+        print(_artifact_paths_line("IMAGE_PATHS", generated))
     return 0
 
 
