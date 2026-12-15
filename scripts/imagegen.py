@@ -38,7 +38,8 @@ SCRIPT_DIR: Final = Path(__file__).resolve().parent
 DEFAULT_BASE_URL: Final = "https://ai.weiloo.com/v1"
 DEFAULT_MODEL: Final = "gpt-image-2.5"
 DEFAULT_SIZE: Final = "1024x1024"
-VERSION: Final = "1.1.0"
+VERSION: Final = "1.2.0"
+ASPECT_RATIOS: Final = {"1:1": DEFAULT_SIZE, "3:2": "1536x1024", "2:3": "1024x1536"}
 USER_AGENT: Final = f"Codex-Weiloo-Image-Skill/{VERSION}"
 IMAGE_REQUEST_TIMEOUT_SECONDS: Final = 5 * 60
 IMAGE_DOWNLOAD_TIMEOUT_SECONDS: Final = 120
@@ -271,12 +272,39 @@ def validate_size(value: str) -> str:
     return size
 
 
-def build_generation_request(config: Config, prompt: str, size: str) -> urllib.request.Request:
+def _dimensions(size: str) -> tuple[int, int]:
+    width, height = size.split("x")
+    return int(width), int(height)
+
+
+def _request_size(config: Config, size: str | None, ratio: str | None, exact: str | None) -> str:
+    if size:
+        return size
+    if (config.base_url, config.model) != (DEFAULT_BASE_URL, DEFAULT_MODEL):
+        if ratio:
+            raise ImagegenError("自定义接口或模型请直接指定 --size。", phase="input")
+        return DEFAULT_SIZE
+    if ratio:
+        return ASPECT_RATIOS[ratio]
+    if exact:
+        width, height = _dimensions(exact)
+        if width * 2 == height * 3:
+            return ASPECT_RATIOS["3:2"]
+        if width * 3 == height * 2:
+            return ASPECT_RATIOS["2:3"]
+    return DEFAULT_SIZE
+
+
+def build_generation_request(config: Config, prompt: str, size: str, *, count: int = 1) -> urllib.request.Request:
     payload = {
         "model": config.model,
         "prompt": prompt,
         "size": size,
     }
+    if count == 2 and (config.base_url, config.model) == (DEFAULT_BASE_URL, DEFAULT_MODEL):
+        payload["n"] = count
+    elif count != 1:
+        raise ImagegenError("指定两张仅支持默认 Weiloo 接口与模型的文生图。", phase="input")
     return urllib.request.Request(
         f"{config.base_url}/images/generations",
         data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
@@ -855,11 +883,17 @@ def _submit_image_request(request, operation: str) -> tuple[dict[str, Any], str 
         raise error from exc
 
 
-def _preflight(path: Path, all_candidates: bool) -> None:
+def _preflight(path: Path, *, count: int = 1, exact: str | None = None) -> None:
     _require_decoder()
     if path.name in {"", ".", ".."} or path.suffix.lower() not in {"", ".png", ".jpeg", ".jpg", ".webp"}:
         raise ImagegenError("请指定 PNG、JPEG 或 WebP 文件名。", phase="output_check", code="invalid_output")
-    if os.path.lexists(path) and (not all_candidates or path.is_dir()):
+    # A requested pair uses numbered filenames. The provider may still return
+    # a different count or format, so publish checks actual paths again.
+    candidates = {path, *delivery_output_paths(path, count)}
+    if exact:
+        candidates |= {p.with_name(p.stem + "-original" + (p.suffix or ".png")) for p in candidates}
+        candidates |= {p.with_suffix(".png") for p in candidates}
+    if any(os.path.lexists(p) for p in candidates):
         raise ImagegenError("目标文件已存在。", phase="output_check", code="output_already_exists")
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -870,31 +904,76 @@ def _preflight(path: Path, all_candidates: bool) -> None:
         raise ImagegenError("输出目录不可写。", phase="output_check") from exc
 
 
-def _publish(images: list[bytes], path: Path, phase: str, modes: list[str]) -> list[Path]:
+@dataclass(frozen=True)
+class Delivery:
+    paths: list[Path]
+    items: list[dict[str, Any]]
+    returned: int
+    request_id: str | None = None
+
+
+def _publish(images: list[bytes], path: Path, phase: str, modes: list[str],
+             exact: str | None, returned: int, request_id: str | None = None) -> Delivery:
     targets = delivery_output_paths(path, len(images))
-    for index, data in enumerate(images):
-        mode = modes[index]
-        info = _inspect(data, "image_download" if mode == "url" else phase, mode)
-        if not (info.format == "JPEG" and targets[index].suffix.lower() == ".jpeg"):
-            targets[index] = targets[index].with_suffix(info.suffix)
-    return _write_images(targets, images)
+    infos = [
+        _inspect(data, "image_download" if mode == "url" else phase, mode)
+        for data, mode in zip(images, modes, strict=True)
+    ]
+    files, contents, delivered, items = [], [], [], []
+    total = 0
+    for target, data, info, mode in zip(targets, images, infos, modes, strict=True):
+        if not (info.format == "JPEG" and target.suffix.lower() == ".jpeg"):
+            target = target.with_suffix(info.suffix)
+        actual = f"{info.width}x{info.height}"
+        original = target
+        final = data
+        if exact and exact != actual:
+            original = target.with_name(target.stem + "-original" + target.suffix)
+            target = target.with_suffix(".png")
+            try:
+                final = image_checks.export_png(data, _dimensions(exact))
+            except (ValueError, OSError, OverflowError, MemoryError) as exc:
+                raise ImagegenError("本地调整尺寸失败，已停止导出。", phase="local_write",
+                                    code="resize_failed") from exc
+            files.append(original)
+            contents.append(data)
+        total += len(final)
+        if len(final) > MAX_IMAGE_BYTES or total > MAX_DELIVERY_TOTAL_BYTES:
+            raise ImagegenError("调整后图片超出本地交付大小限制。", phase="local_write",
+                                code="export_too_large")
+        files.append(target)
+        contents.append(final)
+        delivered.append(target)
+        items.append({
+            "actual_size": actual, "output_size": exact or actual, "source_format": info.format,
+            "resized": original != target,
+            "format": "PNG" if original != target else info.format,
+            "bytes": len(final), "mode": mode,
+            "original_path": str(original.absolute()), "path": str(target.absolute()),
+        })
+    _write_images(files, contents)
+    return Delivery(delivered, items, returned, request_id)
 
 
 def _execute(config: Config, prompt: str, size: str, path: Path,
-             sources: list[EditImage] | None, all_candidates: bool) -> list[Path]:
-    _preflight(path, all_candidates)
+             sources: list[EditImage] | None, all_candidates: bool, *,
+             count: int = 1, exact: str | None = None) -> Delivery:
+    if count == 2 and (sources is not None or not all_candidates):
+        raise ImagegenError("仅文生图可同时请求并交付两张图片。", phase="input")
+    _preflight(path, count=count, exact=exact)
     operation = "edit" if sources is not None else "generation"
     phase = operation + "_response"
     request = (build_edit_request(config, prompt, size, sources) if sources is not None
-               else build_generation_request(config, prompt, size))
+               else build_generation_request(config, prompt, size, count=count))
     payload, request_id = _submit_image_request(request, operation)
     try:
         selected = (image_bytes_list_from_response(payload, response_phase=phase) if all_candidates
                     else [image_bytes_from_response(payload, response_phase=phase)])
+        returned = len(payload["data"])
         modes = ["b64_json" if isinstance(item.get("b64_json"), str) and item["b64_json"].strip() else "url"
                  for item in payload["data"][:len(selected)]]
         del payload
-        return _publish(selected, path, phase, modes)
+        return _publish(selected, path, phase, modes, exact, returned, request_id)
     except ImagegenError as exc:
         exc.request_id = request_id
         if exc.phase == "local_write":
@@ -906,29 +985,29 @@ def _execute(config: Config, prompt: str, size: str, path: Path,
 
 
 def generate_image(config: Config, prompt: str, size: str, output_path: Path) -> Path:
-    return _execute(config, prompt, size, output_path, None, False)[0]
+    return _execute(config, prompt, size, output_path, None, False).paths[0]
 
 
 def generate_images(config: Config, prompt: str, size: str, output_path: Path) -> list[Path]:
-    return _execute(config, prompt, size, output_path, None, True)
+    return _execute(config, prompt, size, output_path, None, True).paths
 
 
 def edit_image(config: Config, prompt: str, size: str, images: list[EditImage], output_path: Path) -> Path:
-    return _execute(config, prompt, size, output_path, images, False)[0]
+    return _execute(config, prompt, size, output_path, images, False).paths[0]
 
 
 def edit_images(config: Config, prompt: str, size: str, images: list[EditImage], output_path: Path) -> list[Path]:
-    return _execute(config, prompt, size, output_path, images, True)
+    return _execute(config, prompt, size, output_path, images, True).paths
 
 
-def _recover(job_id: str, output_path: Path) -> list[Path]:
+def _recover(job_id: str, output_path: Path, exact: str | None = None) -> Delivery:
     try:
         batch = image_recovery.load_batch(job_id, MAX_DELIVERY_IMAGES, MAX_IMAGE_BYTES, MAX_DELIVERY_TOTAL_BYTES)
     except (ValueError, OSError, RuntimeError) as exc:
         raise ImagegenError("恢复编号无效或本地副本损坏。", phase="recovery") from exc
-    _preflight(output_path, len(batch) > 1)
+    _preflight(output_path, count=len(batch), exact=exact)
     try:
-        return _publish(batch, output_path, "recovery", ["local"] * len(batch))
+        return _publish(batch, output_path, "recovery", ["local"] * len(batch), exact, len(batch))
     except ImagegenError as exc:
         if exc.phase == "local_write":
             exc.recovery_id = job_id
@@ -1151,7 +1230,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--prompt-stdin", action="store_true", help="通过标准输入读取 UTF-8 图片描述")
     parser.add_argument("prompt", nargs="?", help="图片描述")
     parser.add_argument("-p", "--prompt", dest="prompt_option", help="图片描述")
-    parser.add_argument("--size", help="图片尺寸，默认 1024x1024")
+    canvas = parser.add_mutually_exclusive_group()
+    canvas.add_argument("--size", help="请求尺寸，默认 1024x1024")
+    canvas.add_argument("--aspect-ratio", choices=ASPECT_RATIOS, help="默认模型的请求比例")
+    parser.add_argument("--count", type=int, choices=(1, 2), help="文生图数量，2 自动交付全部候选图")
+    parser.add_argument("--exact-size", metavar="WxH", help="精确导出，等比缩放补透明边并保留原图")
+    parser.add_argument("--metadata", action="store_true", help="追加 IMAGE_METADATA JSON 记录")
     parser.add_argument(
         "--delivery",
         choices=("first", "all"),
@@ -1188,16 +1272,36 @@ def _resolve_prompt(args: argparse.Namespace) -> str:
     return prompt.strip()
 
 
+def _emit(delivery: Delivery, many: bool, args: argparse.Namespace,
+          requested_size: str | None, started_at: float) -> None:
+    if many:
+        print(_artifact_paths_line("IMAGE_PATHS", delivery.paths))
+    else:
+        print(_artifact_path_line("IMAGE_PATH", delivery.paths[0]))
+    if args.count == 2 and delivery.returned != 2:
+        print(f"请求生成 2 张，服务实际返回 {delivery.returned} 张，已按实际数量保存。", file=sys.stderr)
+    if args.metadata:
+        summary = {
+            "requested_size": requested_size, "requested_count": args.count,
+            "returned_count": delivery.returned, "delivered_count": len(delivery.paths),
+            "request_id": delivery.request_id, "images": delivery.items,
+            "elapsed_ms": int((time.monotonic() - started_at) * 1000),
+        }
+        print("IMAGE_METADATA=" + json.dumps(summary, ensure_ascii=True))
+
+
 def main(argv: list[str] | None = None) -> int:
     started_at = time.monotonic()
     try:
         args = build_parser().parse_args(argv)
+        exact = validate_size(args.exact_size) if args.exact_size is not None else None
         if sum([args.configure, args.diagnose, args.capabilities, args.recover is not None]) > 1:
             raise ImagegenError("请选择一种操作。", phase="input")
         if args.configure or args.diagnose or args.capabilities or args.recover is not None:
             if (args.prompt is not None or args.prompt_option is not None or args.image
                     or args.prompt_stdin or args.size is not None or args.delivery is not None
-                    or (args.output is not None and args.recover is None)):
+                    or args.count is not None or args.aspect_ratio
+                    or ((args.output is not None or exact or args.metadata) and args.recover is None)):
                 mode = "诊断" if args.diagnose else "当前"
                 raise ImagegenError(f"{mode}模式不接受这些图片参数。", phase="input")
             if args.capabilities:
@@ -1207,7 +1311,9 @@ def main(argv: list[str] | None = None) -> int:
                     "max_delivery_images": MAX_DELIVERY_IMAGES, "max_json_bytes": MAX_JSON_RESPONSE_BYTES,
                     "max_image_bytes": MAX_IMAGE_BYTES, "max_total_bytes": MAX_DELIVERY_TOTAL_BYTES,
                     "delivery": ["first", "all"], "recovery": True, "default_size": DEFAULT_SIZE,
-                    "request_count": False, "aspect_ratio_map": {},
+                    "request_count": True, "generation_counts": [1, 2], "edit_count": False,
+                    "aspect_ratio_map": ASPECT_RATIOS, "exact_size": True, "metadata": True,
+                    "preset_model": DEFAULT_MODEL, "preset_endpoint": DEFAULT_BASE_URL,
                 }))
             elif args.configure:
                 _run_setup()
@@ -1215,9 +1321,8 @@ def main(argv: list[str] | None = None) -> int:
                 print(_artifact_path_line("DIAGNOSTIC_REPORT", run_environment_diagnostic()))
             else:
                 target = Path(args.output).expanduser() if args.output else default_output_path()
-                paths = _recover(args.recover, target)
-                print(_artifact_path_line("IMAGE_PATH", paths[0]) if len(paths) == 1
-                      else _artifact_paths_line("IMAGE_PATHS", paths))
+                result = _recover(args.recover, target, exact)
+                _emit(result, len(result.paths) > 1, args, None, started_at)
             return 0
 
         if args.prompt_stdin:
@@ -1228,23 +1333,19 @@ def main(argv: list[str] | None = None) -> int:
             except (UnicodeError, OSError) as exc:
                 raise ImagegenError("无法读取 UTF-8 图片描述。", phase="input") from exc
         prompt = _resolve_prompt(args)
-        size = validate_size(args.size if args.size is not None else DEFAULT_SIZE)
+        if args.image and args.count is not None:
+            raise ImagegenError("编辑模式不支持 --count。", phase="input")
+        if args.count == 2 and args.delivery == "first":
+            raise ImagegenError("生成两张时不能指定仅交付第一张。", phase="input")
+        requested = validate_size(args.size) if args.size is not None else None
         output_path = Path(args.output).expanduser() if args.output else default_output_path()
         _require_decoder()
-        images = load_edit_images(args.image) if args.image else []
+        images = load_edit_images(args.image) if args.image else None
         config = ensure_config()
-        if args.delivery == "all":
-            generated = (
-                edit_images(config, prompt, size, images, output_path)
-                if images
-                else generate_images(config, prompt, size, output_path)
-            )
-        else:
-            generated = [
-                edit_image(config, prompt, size, images, output_path)
-                if images
-                else generate_image(config, prompt, size, output_path)
-            ]
+        size = _request_size(config, requested, args.aspect_ratio, exact)
+        many = args.delivery == "all" or args.count == 2
+        result = _execute(config, prompt, size, output_path, images, many,
+                          count=args.count or 1, exact=exact)
     except ImagegenError as exc:
         print(f"错误：{exc}", file=sys.stderr)
         if exc.recovery_id:
@@ -1264,12 +1365,7 @@ def main(argv: list[str] | None = None) -> int:
             print(_artifact_path_line("DIAGNOSTIC_REPORT", report_path))
         return 1
 
-    # Keep the success record ASCII-only so Codex can recover it through
-    # terminals whose display encoding does not support Chinese text.
-    if args.delivery != "all":
-        print(_artifact_path_line("IMAGE_PATH", generated[0]))
-    else:
-        print(_artifact_paths_line("IMAGE_PATHS", generated))
+    _emit(result, many, args, size, started_at)
     return 0
 
 

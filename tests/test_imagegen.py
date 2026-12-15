@@ -585,7 +585,7 @@ class ImagegenTests(unittest.TestCase):
 
             with (
                 mock.patch.object(self.imagegen, "ensure_config", return_value=self._config()),
-                mock.patch.object(self.imagegen, "edit_image", return_value=generated_path) as edit_image,
+                mock.patch.object(self.imagegen, "_execute", return_value=self.imagegen.Delivery([generated_path], [], 1)) as execute,
                 mock.patch.object(self.imagegen, "generate_image") as generate_image,
                 contextlib.redirect_stdout(stdout),
             ):
@@ -594,7 +594,8 @@ class ImagegenTests(unittest.TestCase):
                 )
 
         self.assertEqual(exit_code, 0)
-        edit_image.assert_called_once()
+        execute.assert_called_once()
+        self.assertEqual(len(execute.call_args.args[4]), 1)
         generate_image.assert_not_called()
         self.assertTrue(stdout.getvalue().startswith("IMAGE_PATH="))
 
@@ -784,7 +785,7 @@ class ImagegenTests(unittest.TestCase):
 
             with (
                 mock.patch.object(self.imagegen, "ensure_config"),
-                mock.patch.object(self.imagegen, "generate_image", return_value=generated_path),
+                mock.patch.object(self.imagegen, "_execute", return_value=self.imagegen.Delivery([generated_path], [], 1)),
                 contextlib.redirect_stdout(stdout),
             ):
                 exit_code = self.imagegen.main(
@@ -809,7 +810,7 @@ class ImagegenTests(unittest.TestCase):
 
             with (
                 mock.patch.object(self.imagegen, "ensure_config"),
-                mock.patch.object(self.imagegen, "generate_images", return_value=generated_paths),
+                mock.patch.object(self.imagegen, "_execute", return_value=self.imagegen.Delivery(generated_paths, [], 2)),
                 contextlib.redirect_stdout(stdout),
             ):
                 exit_code = self.imagegen.main(
@@ -846,7 +847,7 @@ class ImagegenTests(unittest.TestCase):
             with (
                 mock.patch.object(self.imagegen.Path, "cwd", return_value=workspace),
                 mock.patch.object(self.imagegen, "ensure_config"),
-                mock.patch.object(self.imagegen, "generate_image", side_effect=failure),
+                mock.patch.object(self.imagegen, "_execute", side_effect=failure),
                 contextlib.redirect_stdout(stdout),
                 contextlib.redirect_stderr(stderr),
             ):

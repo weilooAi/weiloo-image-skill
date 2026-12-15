@@ -204,6 +204,153 @@ class DeliveryTests(unittest.TestCase):
         self.api.assert_called_once()
 
 
+class GenerationOptionsTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(contextlib.chdir(self.root))
+        self.api = self.enterContext(patch.object(transport, "open_api"))
+        self.config = self.enterContext(patch.object(app, "ensure_config", return_value=app.Config(
+            "test-token", app.DEFAULT_BASE_URL, app.DEFAULT_MODEL
+        )))
+
+    def invoke(self, *args, expected=0):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            self.assertEqual(app.main(list(args)), expected, err.getvalue())
+        self.stderr = err.getvalue()
+        self.assertNotIn("test-token", out.getvalue())
+        self.assertNotIn("private-prompt", out.getvalue())
+        return {tag: json.loads(value) for tag, value in
+                (line.split("=", 1) for line in out.getvalue().splitlines())}
+
+    def test_passive_all_checks_base_target_before_request(self):
+        Path("taken.png").write_bytes(b"old")
+        self.invoke("demo", "--delivery", "all", "--output", "taken.png", expected=1)
+        self.api.assert_not_called()
+
+    def test_exact_size_reserved_files_checked_before_submission(self):
+        for name in ("avatar-original.png", "pair-1-original.png", "pair-2.png"):
+            with self.subTest(name=name):
+                path = Path(name)
+                path.write_bytes(b"preserve")
+                args = ["--count", "2", "-o", "pair.png"] if name.startswith("pair") else ["-o", "avatar.png"]
+                result = self.invoke("demo", "--exact-size", "512x512", *args, expected=1)
+                report = Path(result["DIAGNOSTIC_REPORT"]).read_text(encoding="utf8")
+                self.assertIn("output_already_exists", report)
+                self.assertEqual(path.read_bytes(), b"preserve")
+                path.unlink()
+        self.api.assert_not_called()
+
+    def test_exact_size_same_extension_keeps_original_and_output_separate(self):
+        from PIL import Image
+        self.api.return_value = response(picture())
+        out = self.invoke("demo", "--exact-size", "100x100", "--metadata")
+        item = out["IMAGE_METADATA"]["images"][0]
+        self.assertNotEqual(item["original_path"], item["path"])
+        self.assertTrue(Path(item["original_path"]).exists())
+        with Image.open(item["path"]) as image:
+            self.assertEqual(image.size, (100, 100))
+
+    def test_pair_single_post_metadata_and_order(self):
+        files = [picture("JPEG"), picture("WEBP")]
+        self.api.return_value = response(*files)
+        self.api.return_value.headers = {"x-request-id": "req_42"}
+        out = self.invoke("private-prompt", "--count", "2", "--aspect-ratio", "3:2", "--metadata")
+        self.api.assert_called_once()
+        body = json.loads(self.api.call_args.args[0].data)
+        self.assertEqual((body["n"], body["size"]), (2, "1536x1024"))
+        self.assertEqual([Path(p).read_bytes() for p in out["IMAGE_PATHS"]], files)
+        meta = out["IMAGE_METADATA"]
+        self.assertEqual(meta["request_id"], "req_42")
+        self.assertEqual([meta[k] for k in ("requested_count", "returned_count", "delivered_count")], [2, 2, 2])
+        self.assertEqual([im["format"] for im in meta["images"]], ["JPEG", "WEBP"])
+
+    def test_pair_shortfall_keeps_result_and_warns(self):
+        self.api.return_value = response(picture())
+        out = self.invoke("demo", "--count", "2")
+        self.assertEqual(len(out["IMAGE_PATHS"]), 1)
+        self.assertIn("实际返回 1 张", self.stderr)
+        self.api.assert_called_once()
+
+    def test_ratio_and_passive_delivery_never_set_count(self):
+        for ratio, size in [("1:1", "1024x1024"), ("3:2", "1536x1024"), ("2:3", "1024x1536")]:
+            self.api.return_value = response(picture())
+            self.invoke("demo", "--aspect-ratio", ratio, "--delivery", "all")
+            body = json.loads(self.api.call_args.args[0].data)
+            self.assertEqual(body["size"], size)
+            self.assertNotIn("n", body)
+
+    def test_edit_with_local_resize_and_transparent_padding(self):
+        from PIL import Image
+        path = self.root / "source.png"
+        path.write_bytes(picture())
+        original = picture("JPEG")
+        self.api.return_value = response(original)
+        out = self.invoke("demo", "--image", str(path), "--exact-size", "100x150", "--metadata")
+        req = self.api.call_args.args[0]
+        self.assertTrue(req.full_url.endswith("/edits"))
+        self.assertIn(b"1024x1536", req.data)
+        self.assertNotIn(b'name="n"', req.data)
+        item = out["IMAGE_METADATA"]["images"][0]
+        self.assertEqual(Path(item["original_path"]).read_bytes(), original)
+        self.assertEqual(item["actual_size"], "20x12")
+        self.assertEqual(item["output_size"], "100x150")
+        self.assertEqual(item["path"], out["IMAGE_PATH"])
+        with Image.open(item["path"]) as image:
+            self.assertEqual(image.size, (100, 150))
+            self.assertEqual(image.getbbox(), (0, 45, 100, 105))
+
+    def test_matching_exact_size_preserves_bytes_without_duplicate(self):
+        from PIL import Image
+        b = io.BytesIO()
+        Image.new("RGB", (100, 100)).save(b, "JPEG")
+        self.api.return_value = response(b.getvalue())
+        out = self.invoke("demo", "--size", "1024x1024", "--exact-size", "100x100", "--metadata")
+        item = out["IMAGE_METADATA"]["images"][0]
+        self.assertEqual(item["original_path"], out["IMAGE_PATH"])
+        self.assertFalse(item["resized"])
+        self.assertEqual(Path(item["path"]).read_bytes(), b.getvalue())
+
+    def test_export_rollback_and_offline_recovery(self):
+        originals = [picture(), picture("JPEG")]
+        self.api.return_value = response(*originals)
+        write = app._write_new_file_atomically
+        def fail_last(path, data):
+            if path.name == "pair-2.png":
+                raise app.ImagegenError("write failure", phase="local_write")
+            write(path, data)
+        with patch.object(app, "_write_new_file_atomically", side_effect=fail_last):
+            error = self.invoke("demo", "--count", "2", "--exact-size", "150x100",
+                                "--output", "pair.png", expected=1)
+        self.assertFalse(list(self.root.glob("pair*")))
+        job = Path(error["DIAGNOSTIC_REPORT"]).read_text(encoding="utf8").split("--recover ")[1].split()[0]
+        restored = self.invoke("--recover", job, "--exact-size", "150x100", "--metadata")
+        self.api.assert_called_once()
+        self.config.assert_called_once()
+        self.assertEqual([Path(i["original_path"]).read_bytes()
+                          for i in restored["IMAGE_METADATA"]["images"]], originals)
+        self.assertEqual(len(restored["IMAGE_PATHS"]), 2)
+
+    def test_unverified_provider_rejected_before_request(self):
+        self.config.return_value = app.Config("test-token", "https://example.test", app.DEFAULT_MODEL)
+        self.invoke("demo", "--count", "2", expected=1)
+        self.invoke("demo", "--aspect-ratio", "3:2", expected=1)
+        self.api.assert_not_called()
+
+    def test_options_rejected_without_network(self):
+        Path("pair-2.png").write_bytes(b"existing")
+        for args in [
+            ["--image", "input.png", "--count", "2"], ["--count", "3"],
+            ["--count", "2", "--delivery", "first"], ["--exact-size", "99999x99999"],
+            ["--aspect-ratio", "16:9"], ["--aspect-ratio", "1:1", "--size", "1024x1024"],
+            ["--count", "2", "-o", "pair.png"],
+        ]:
+            self.invoke("demo", *args, expected=1)
+        self.invoke("--diagnose", "--metadata", expected=1)
+        self.invoke("--recover", "job", "--count", "2", expected=1)
+        self.api.assert_not_called()
+
+
 class TransportTests(unittest.TestCase):
     def test_reject_untrusted_downloads_and_redirects(self):
         request = urllib.request.Request("https://cdn.example.test/file")

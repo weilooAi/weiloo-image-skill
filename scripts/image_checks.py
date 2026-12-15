@@ -45,3 +45,22 @@ def inspect_image(data: bytes) -> ImageInfo:
     except (OSError, ValueError, SyntaxError, EOFError, OverflowError, image.DecompressionBombError) as exc:
         raise ValueError("invalid image") from exc
     return info
+
+
+def export_png(data: bytes, target: tuple[int, int]) -> bytes:
+    """Fit without cropping, preserving transparency and correcting EXIF orientation."""
+    image = require_decoder()
+    from PIL import ImageOps
+
+    with image.open(BytesIO(data), formats=list(FORMATS)) as source:
+        ImageOps.exif_transpose(source, in_place=True)
+        scale = min(target[0] / source.width, target[1] / source.height)
+        size = tuple(max(1, round(side * scale)) for side in source.size)
+        fitted = source.convert("RGBA").resize(size, image.Resampling.LANCZOS)
+        if fitted.size != target:
+            canvas = image.new("RGBA", target)
+            canvas.paste(fitted, ((target[0] - fitted.width) // 2, (target[1] - fitted.height) // 2))
+            fitted = canvas
+        output = BytesIO()
+        fitted.save(output, format="PNG")
+        return output.getvalue()
