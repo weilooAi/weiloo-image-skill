@@ -251,6 +251,14 @@ class GenerationOptionsTests(unittest.TestCase):
         with Image.open(item["path"]) as image:
             self.assertEqual(image.size, (100, 100))
 
+    def test_metadata_matches_canonical_path_with_parent_reference(self):
+        Path("subdir").mkdir()
+        self.api.return_value = response(picture())
+        out = self.invoke("demo", "--output", "subdir/../test.png", "--metadata")
+        item = out["IMAGE_METADATA"]["images"][0]
+        self.assertEqual(item["original_path"], out["IMAGE_PATH"])
+        self.assertEqual(item["path"], out["IMAGE_PATH"])
+
     def test_pair_single_post_metadata_and_order(self):
         files = [picture("JPEG"), picture("WEBP")]
         self.api.return_value = response(*files)

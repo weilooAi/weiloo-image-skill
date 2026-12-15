@@ -949,7 +949,7 @@ def _publish(images: list[bytes], path: Path, phase: str, modes: list[str],
             "resized": original != target,
             "format": "PNG" if original != target else info.format,
             "bytes": len(final), "mode": mode,
-            "original_path": str(original.absolute()), "path": str(target.absolute()),
+            "original_path": str(original.resolve()), "path": str(target.resolve()),
         })
     _write_images(files, contents)
     return Delivery(delivered, items, returned, request_id)
