@@ -14,9 +14,20 @@ import unittest
 from unittest import mock
 import urllib.error
 
+from PIL import Image
+
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS = ROOT / "scripts"
+
+
+sys.path.insert(0, str(SCRIPTS))
+
+
+def picture(fmt="PNG", color="red"):
+    data = io.BytesIO()
+    Image.new("RGB", (20, 12), color).save(data, fmt)
+    return data.getvalue()
 
 
 def load_module(name: str, filename: str):
@@ -81,6 +92,11 @@ class TimeoutResponse:
 class ImagegenTests(unittest.TestCase):
     def setUp(self) -> None:
         self.imagegen = load_module("weiloo_imagegen_under_test", "imagegen.py")
+        # Fail closed if a test misses its transport mock.
+        self.enterContext(mock.patch.object(self.imagegen.image_transport, "open_download",
+                                            side_effect=AssertionError("unexpected download")))
+        self.enterContext(mock.patch.object(self.imagegen.image_transport, "open_api",
+                                            side_effect=AssertionError("unexpected HTTP")))
         self.setup = load_module("weiloo_setup_under_test", "setup.py")
 
     def _config(self):
@@ -91,13 +107,8 @@ class ImagegenTests(unittest.TestCase):
         )
 
     def _write_edit_image(self, directory: Path, name: str, image_type: str) -> Path:
-        payloads = {
-            "png": b"\x89PNG\r\n\x1a\nfixture-png",
-            "jpeg": b"\xff\xd8\xfffixture-jpeg",
-            "webp": b"RIFF\x0c\x00\x00\x00WEBPfixture-webp",
-        }
         path = directory / name
-        path.write_bytes(payloads[image_type])
+        path.write_bytes(picture(image_type))
         return path
 
     def test_setup_writes_the_supported_user_configuration(self) -> None:
@@ -173,11 +184,11 @@ class ImagegenTests(unittest.TestCase):
                 base_url="https://ai.weiloo.com/v1",
                 model="gpt-image-2.5",
             )
-            image_bytes = b"\x89PNG\r\n\x1a\nimage-data"
+            image_bytes = picture()
             encoded_image = base64.b64encode(image_bytes).decode("ascii")
             response = FakeJsonResponse({"data": [{"b64_json": encoded_image}]})
 
-            with mock.patch.object(self.imagegen.urllib.request, "urlopen", return_value=response) as urlopen:
+            with mock.patch.object(self.imagegen.image_transport, "open_api", return_value=response) as urlopen:
                 written_path = self.imagegen.generate_image(
                     config,
                     prompt="一座未来城市",
@@ -204,7 +215,7 @@ class ImagegenTests(unittest.TestCase):
             self.assertEqual(request.get_header("Content-type"), "application/json")
             self.assertEqual(
                 request.get_header("User-agent"),
-                "Codex-Weiloo-Image-Skill/1.0",
+                f"Codex-Weiloo-Image-Skill/{self.imagegen.VERSION}",
             )
             self.assertEqual(written_path, output_path)
             self.assertEqual(output_path.read_bytes(), image_bytes)
@@ -217,13 +228,16 @@ class ImagegenTests(unittest.TestCase):
                 base_url="https://ai.weiloo.com/v1",
                 model="gpt-image-2.5",
             )
-            image_bytes = b"url-image-data"
+            image_bytes = picture()
             responses = [
                 FakeJsonResponse({"data": [{"url": "https://images.example.test/result.png"}]}),
                 FakeBinaryResponse(image_bytes),
             ]
 
-            with mock.patch.object(self.imagegen.urllib.request, "urlopen", side_effect=responses) as urlopen:
+            with (
+                mock.patch.object(self.imagegen.image_transport, "open_api", return_value=responses[0]) as urlopen,
+                mock.patch.object(self.imagegen.image_transport, "open_download", return_value=responses[1]) as download,
+            ):
                 self.imagegen.generate_image(
                     config,
                     prompt="一座未来城市",
@@ -231,25 +245,26 @@ class ImagegenTests(unittest.TestCase):
                     output_path=output_path,
                 )
 
-            self.assertEqual(urlopen.call_count, 2)
+            urlopen.assert_called_once()
+            download.assert_called_once()
             self.assertEqual(
                 urlopen.call_args_list[0].kwargs["timeout"],
                 self.imagegen.IMAGE_REQUEST_TIMEOUT_SECONDS,
             )
             self.assertEqual(
-                urlopen.call_args_list[1].kwargs["timeout"],
+                download.call_args.kwargs["timeout"],
                 self.imagegen.IMAGE_DOWNLOAD_TIMEOUT_SECONDS,
             )
-            download_request = urlopen.call_args_list[1].args[0]
+            download_request = download.call_args.args[0]
             self.assertEqual(download_request.get_header("Accept"), "image/*")
             self.assertEqual(
                 download_request.get_header("User-agent"),
-                "Codex-Weiloo-Image-Skill/1.0",
+                f"Codex-Weiloo-Image-Skill/{self.imagegen.VERSION}",
             )
             self.assertEqual(output_path.read_bytes(), image_bytes)
 
     def test_response_limit_is_bounded_and_has_a_structured_error_code(self) -> None:
-        self.assertEqual(self.imagegen.MAX_JSON_RESPONSE_BYTES, 20 * 1024 * 1024)
+        self.assertGreater(self.imagegen.MAX_JSON_RESPONSE_BYTES, 4 * self.imagegen.MAX_DELIVERY_TOTAL_BYTES // 3)
 
         with mock.patch.object(self.imagegen, "MAX_JSON_RESPONSE_BYTES", 8):
             with self.assertRaises(self.imagegen.ImagegenError) as ctx:
@@ -259,8 +274,8 @@ class ImagegenTests(unittest.TestCase):
         self.assertEqual(ctx.exception.code, "response_body_too_large")
 
     def test_multi_candidate_response_uses_the_first_candidate_by_default(self) -> None:
-        first = b"\x89PNG\r\n\x1a\nfirst"
-        second = b"\x89PNG\r\n\x1a\nsecond"
+        first = picture()
+        second = picture(color="blue")
         payload = {
             "data": [
                 {"b64_json": base64.b64encode(first).decode("ascii")},
@@ -275,8 +290,8 @@ class ImagegenTests(unittest.TestCase):
     def test_all_delivery_writes_every_candidate_with_indexed_paths(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             output_path = Path(temp_dir) / "candidates.png"
-            first = b"\x89PNG\r\n\x1a\nfirst"
-            second = b"\x89PNG\r\n\x1a\nsecond"
+            first = picture()
+            second = picture(color="blue")
             response = FakeJsonResponse(
                 {
                     "data": [
@@ -286,7 +301,7 @@ class ImagegenTests(unittest.TestCase):
                 }
             )
 
-            with mock.patch.object(self.imagegen.urllib.request, "urlopen", return_value=response):
+            with mock.patch.object(self.imagegen.image_transport, "open_api", return_value=response):
                 output_paths = self.imagegen.generate_images(
                     self._config(),
                     prompt="两张候选图",
@@ -302,7 +317,7 @@ class ImagegenTests(unittest.TestCase):
             self.assertEqual(output_paths[1].read_bytes(), second)
 
     def test_all_delivery_enforces_candidate_and_total_size_limits(self) -> None:
-        image = b"\x89PNG\r\n\x1a\ncandidate"
+        image = picture()
         payload = {
             "data": [
                 {"b64_json": base64.b64encode(image).decode("ascii")},
@@ -354,8 +369,7 @@ class ImagegenTests(unittest.TestCase):
         with (
             mock.patch.object(self.imagegen, "MAX_DELIVERY_TOTAL_BYTES", 10),
             mock.patch.object(
-                self.imagegen.urllib.request,
-                "urlopen",
+                self.imagegen.image_transport, "open_download",
                 side_effect=[first_response, second_response],
             ),
         ):
@@ -367,7 +381,7 @@ class ImagegenTests(unittest.TestCase):
         self.assertEqual(second_response.read_sizes, [3])
 
     def test_first_delivery_ignores_an_invalid_trailing_candidate(self) -> None:
-        first = b"\x89PNG\r\n\x1a\nfirst"
+        first = picture()
         payload = {
             "data": [
                 {"b64_json": base64.b64encode(first).decode("ascii")},
@@ -387,13 +401,12 @@ class ImagegenTests(unittest.TestCase):
             input_images = self.imagegen.load_edit_images(
                 [str(source), str(background), str(material)]
             )
-            result = b"\x89PNG\r\n\x1a\nedit-result"
+            result = picture()
             encoded_result = base64.b64encode(result).decode("ascii")
             response = FakeJsonResponse({"data": [{"b64_json": encoded_result}]})
 
             with mock.patch.object(
-                self.imagegen.urllib.request,
-                "urlopen",
+                self.imagegen.image_transport, "open_api",
                 return_value=response,
             ) as urlopen:
                 written_path = self.imagegen.edit_image(
@@ -440,8 +453,8 @@ class ImagegenTests(unittest.TestCase):
         body = request.data
         self.assertEqual(body.count(b'name="image"'), 2)
         self.assertLess(body.index(b'filename="image-1.webp"'), body.index(b'filename="image-2.png"'))
-        self.assertIn(b"RIFF\x0c\x00\x00\x00WEBPfixture-webp", body)
-        self.assertIn(b"\x89PNG\r\n\x1a\nfixture-png", body)
+        self.assertIn(picture("WEBP"), body)
+        self.assertIn(picture(), body)
 
     def test_edit_accepts_png_jpeg_and_webp_by_binary_signature(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -468,14 +481,13 @@ class ImagegenTests(unittest.TestCase):
             output_path = directory / "edited.png"
             responses = [
                 FakeJsonResponse({"data": [{"url": "https://images.example.test/edited.png"}]}),
-                FakeBinaryResponse(b"edited-from-url"),
+                FakeBinaryResponse(picture()),
             ]
 
-            with mock.patch.object(
-                self.imagegen.urllib.request,
-                "urlopen",
-                side_effect=responses,
-            ) as urlopen:
+            with (
+                mock.patch.object(self.imagegen.image_transport, "open_api", return_value=responses[0]) as urlopen,
+                mock.patch.object(self.imagegen.image_transport, "open_download", return_value=responses[1]) as download,
+            ):
                 self.imagegen.edit_image(
                     self._config(),
                     "换成夜景背景。",
@@ -484,10 +496,11 @@ class ImagegenTests(unittest.TestCase):
                     output_path,
                 )
 
-            self.assertEqual(urlopen.call_count, 2)
+            urlopen.assert_called_once()
+            download.assert_called_once()
             self.assertEqual(urlopen.call_args_list[0].args[0].full_url, "https://ai.weiloo.com/v1/images/edits")
-            self.assertEqual(urlopen.call_args_list[1].args[0].get_header("Accept"), "image/*")
-            self.assertEqual(output_path.read_bytes(), b"edited-from-url")
+            self.assertEqual(download.call_args.args[0].get_header("Accept"), "image/*")
+            self.assertEqual(output_path.read_bytes(), picture())
 
     def test_edit_rejects_missing_paths_directories_and_unreadable_files(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -540,8 +553,8 @@ class ImagegenTests(unittest.TestCase):
                     self.imagegen.load_edit_images([str(source)])
 
             with (
-                mock.patch.object(self.imagegen, "MAX_EDIT_IMAGE_BYTES", 20),
-                mock.patch.object(self.imagegen, "MAX_EDIT_TOTAL_BYTES", 17),
+                mock.patch.object(self.imagegen, "MAX_EDIT_IMAGE_BYTES", len(picture())),
+                mock.patch.object(self.imagegen, "MAX_EDIT_TOTAL_BYTES", len(picture()) + 1),
             ):
                 with self.assertRaisesRegex(self.imagegen.ImagegenError, "总大小"):
                     self.imagegen.load_edit_images([str(source), str(second)])
@@ -572,7 +585,7 @@ class ImagegenTests(unittest.TestCase):
 
             with (
                 mock.patch.object(self.imagegen, "ensure_config", return_value=self._config()),
-                mock.patch.object(self.imagegen, "edit_image", return_value=generated_path) as edit_image,
+                mock.patch.object(self.imagegen, "_execute", return_value=self.imagegen.Delivery([generated_path], [], 1)) as execute,
                 mock.patch.object(self.imagegen, "generate_image") as generate_image,
                 contextlib.redirect_stdout(stdout),
             ):
@@ -581,7 +594,8 @@ class ImagegenTests(unittest.TestCase):
                 )
 
         self.assertEqual(exit_code, 0)
-        edit_image.assert_called_once()
+        execute.assert_called_once()
+        self.assertEqual(len(execute.call_args.args[4]), 1)
         generate_image.assert_not_called()
         self.assertTrue(stdout.getvalue().startswith("IMAGE_PATH="))
 
@@ -602,7 +616,7 @@ class ImagegenTests(unittest.TestCase):
             with (
                 mock.patch.object(self.imagegen.Path, "cwd", return_value=workspace),
                 mock.patch.object(self.imagegen, "ensure_config", return_value=self._config()),
-                mock.patch.object(self.imagegen.urllib.request, "urlopen", side_effect=http_error) as urlopen,
+                mock.patch.object(self.imagegen.image_transport, "open_api", side_effect=http_error) as urlopen,
                 contextlib.redirect_stdout(stdout),
                 contextlib.redirect_stderr(stderr),
             ):
@@ -633,8 +647,7 @@ class ImagegenTests(unittest.TestCase):
             output_path = Path(temp_dir) / "image.png"
 
             with mock.patch.object(
-                self.imagegen.urllib.request,
-                "urlopen",
+                self.imagegen.image_transport, "open_api",
                 side_effect=socket.timeout("timed out"),
             ) as urlopen:
                 with self.assertRaises(self.imagegen.ImagegenError) as ctx:
@@ -663,7 +676,7 @@ class ImagegenTests(unittest.TestCase):
 
             with (
                 mock.patch.object(self.imagegen.Path, "cwd", return_value=workspace),
-                mock.patch.object(self.imagegen.urllib.request, "urlopen") as urlopen,
+                mock.patch.object(self.imagegen.image_transport, "open_api") as urlopen,
                 contextlib.redirect_stdout(stdout),
                 contextlib.redirect_stderr(stderr),
             ):
@@ -691,7 +704,7 @@ class ImagegenTests(unittest.TestCase):
         self.assertEqual(self.imagegen.friendly_error(504), "图片服务响应超时，请稍后重试。")
         self.assertEqual(self.imagegen.friendly_error(None), "无法连接图片服务，请检查网络。")
 
-    def test_url_download_uses_the_same_friendly_http_error(self) -> None:
+    def test_url_download_has_specific_http_error(self) -> None:
         error = urllib.error.HTTPError(
             "https://images.example.test/result.png",
             403,
@@ -700,8 +713,8 @@ class ImagegenTests(unittest.TestCase):
             io.BytesIO(b'{"error":"do not show this"}'),
         )
 
-        with mock.patch.object(self.imagegen.urllib.request, "urlopen", side_effect=error):
-            with self.assertRaisesRegex(self.imagegen.ImagegenError, "图片服务拒绝") as ctx:
+        with mock.patch.object(self.imagegen.image_transport, "open_download", side_effect=error):
+            with self.assertRaisesRegex(self.imagegen.ImagegenError, "下载地址") as ctx:
                 self.imagegen._download_image("https://images.example.test/result.png")
 
         self.assertNotIn("do not show this", str(ctx.exception))
@@ -715,13 +728,13 @@ class ImagegenTests(unittest.TestCase):
             io.BytesIO(b'{"error":"do not show this"}'),
         )
 
-        with mock.patch.object(self.imagegen.urllib.request, "urlopen", side_effect=error):
+        with mock.patch.object(self.imagegen.image_transport, "open_download", side_effect=error):
             with self.assertRaises(self.imagegen.ImagegenError) as ctx:
                 self.imagegen._download_image("https://images.example.test/result.png")
 
         self.assertEqual(ctx.exception.status_code, 504)
         self.assertFalse(ctx.exception.outcome_uncertain)
-        self.assertIn("图片服务响应超时", str(ctx.exception))
+        self.assertIn("图片下载失败", str(ctx.exception))
         self.assertNotIn("仍在生成", str(ctx.exception))
         self.assertNotIn("do not show this", str(ctx.exception))
 
@@ -741,7 +754,7 @@ class ImagegenTests(unittest.TestCase):
 
         with (
             tempfile.TemporaryDirectory() as temp_dir,
-            mock.patch.object(self.imagegen.urllib.request, "urlopen", side_effect=error),
+            mock.patch.object(self.imagegen.image_transport, "open_api", side_effect=error),
         ):
             with self.assertRaisesRegex(self.imagegen.ImagegenError, "API Key 无效") as ctx:
                 self.imagegen.generate_image(
@@ -772,7 +785,7 @@ class ImagegenTests(unittest.TestCase):
 
             with (
                 mock.patch.object(self.imagegen, "ensure_config"),
-                mock.patch.object(self.imagegen, "generate_image", return_value=generated_path),
+                mock.patch.object(self.imagegen, "_execute", return_value=self.imagegen.Delivery([generated_path], [], 1)),
                 contextlib.redirect_stdout(stdout),
             ):
                 exit_code = self.imagegen.main(
@@ -797,7 +810,7 @@ class ImagegenTests(unittest.TestCase):
 
             with (
                 mock.patch.object(self.imagegen, "ensure_config"),
-                mock.patch.object(self.imagegen, "generate_images", return_value=generated_paths),
+                mock.patch.object(self.imagegen, "_execute", return_value=self.imagegen.Delivery(generated_paths, [], 2)),
                 contextlib.redirect_stdout(stdout),
             ):
                 exit_code = self.imagegen.main(
@@ -834,7 +847,7 @@ class ImagegenTests(unittest.TestCase):
             with (
                 mock.patch.object(self.imagegen.Path, "cwd", return_value=workspace),
                 mock.patch.object(self.imagegen, "ensure_config"),
-                mock.patch.object(self.imagegen, "generate_image", side_effect=failure),
+                mock.patch.object(self.imagegen, "_execute", side_effect=failure),
                 contextlib.redirect_stdout(stdout),
                 contextlib.redirect_stderr(stderr),
             ):
@@ -864,8 +877,7 @@ class ImagegenTests(unittest.TestCase):
         )
 
         with mock.patch.object(
-            self.imagegen.urllib.request,
-            "urlopen",
+            self.imagegen.image_transport, "open_api",
             return_value=TimeoutResponse(),
         ):
             with self.assertRaises(self.imagegen.ImagegenError) as ctx:
@@ -892,7 +904,7 @@ class ImagegenTests(unittest.TestCase):
             with (
                 mock.patch.object(self.imagegen.Path, "cwd", return_value=workspace),
                 mock.patch.object(self.imagegen, "load_config", return_value=config),
-                mock.patch.object(self.imagegen.urllib.request, "urlopen", return_value=response) as urlopen,
+                mock.patch.object(self.imagegen.image_transport, "open_api", return_value=response) as urlopen,
                 mock.patch.object(self.imagegen, "generate_image") as generate_image,
                 contextlib.redirect_stdout(stdout),
             ):
@@ -910,7 +922,7 @@ class ImagegenTests(unittest.TestCase):
         generate_image.assert_not_called()
         self.assertIn("图片生成接口：未调用", report)
         self.assertIn("模型接口：HTTP 200", report)
-        self.assertIn("当前模型：可用", report)
+        self.assertIn("当前模型：已列出", report)
         self.assertNotIn("test-api-key", report)
         self.assertTrue(line.isascii())
 
